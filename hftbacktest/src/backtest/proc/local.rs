@@ -46,6 +46,15 @@ where
     trades: Vec<Event>,
     last_feed_latency: Option<(i64, i64)>,
     last_order_latency: Option<(i64, i64, i64)>,
+    // Cumulative executed qty already applied to `state`, per order. Fills are accounted by
+    // the DELTA of the authoritative cumulative (qty - leaves_qty) across responses, never by
+    // trusting a response's (status, exec_qty) pair: non-fill responses echo stale fill fields
+    // (e.g. a cancel losing the race to a fill is rejected back carrying the request's old
+    // PartiallyFilled snapshot -> phantom re-fill), and multi-piece taker walks report
+    // exec_qty per piece only. Entries deliberately live for the whole backtest (never pruned
+    // with terminal orders): a late echo arriving after clear_inactive_orders must still see
+    // the applied total, or it would re-apply the entire fill.
+    applied_exec: HashMap<OrderId, f64>,
 }
 
 impl<AT, LM, MD, FM> Local<AT, LM, MD, FM>
@@ -70,6 +79,7 @@ where
             trades: Vec::with_capacity(last_trades_cap),
             last_feed_latency: None,
             last_order_latency: None,
+            applied_exec: Default::default(),
         }
     }
 
@@ -98,9 +108,25 @@ where
                 wait_resp_order_received = true;
             }
 
-            // Processes receiving order response.
-            if order.status == Status::Filled {
-                self.state.apply_fill(&order);
+            // Fill accounting: apply the DELTA of the authoritative cumulative executed qty
+            // (qty - leaves_qty) vs what was already applied for this order. This is correct
+            // for every response shape at once: per-piece maker/taker fills (delta = piece,
+            // priced at that piece's exec_price), the terminal ack echo after a taker walk
+            // (delta = 0), a cancel/expire ack carrying earlier fills whose piece response is
+            // still in flight (delta = the missing pieces), and duplicate echoes (delta = 0).
+            // Rejected request echoes are skipped outright: the exchange rejected the REQUEST
+            // without touching the order, so any fill fields they carry are stale local
+            // knowledge, and (for echoes of already-pruned orders) applied_exec would start
+            // from a fresh zero and double-count.
+            if order.req != Status::Rejected {
+                let cum_exec = order.qty - order.leaves_qty;
+                let applied = self.applied_exec.entry(order.order_id).or_insert(0.0);
+                if cum_exec - *applied > 1e-9 * (order.qty.abs() + 1.0) {
+                    let mut piece = order.clone();
+                    piece.exec_qty = cum_exec - *applied;
+                    self.state.apply_fill(&piece);
+                    *applied = cum_exec;
+                }
             }
             // Applies the received order response to the local orders.
             match self.orders.entry(order.order_id) {

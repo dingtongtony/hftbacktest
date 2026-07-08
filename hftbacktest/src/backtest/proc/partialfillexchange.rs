@@ -3,7 +3,48 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering as AtomicOrd},
 };
+
+// --- Fill-path instrumentation (process-global) ------------------------------------------
+// Counts/volumes of exchange fills split by the branch that produced them:
+//   EQUAL = trade printed AT our price (queue-model-gated, the same-price case),
+//   CROSS = trade printed strictly THROUGH our price (marketable, budget-capped),
+//   BEST  = best price moved through our resting order via a depth update (book cross).
+// Volumes are stored as qty*1000 fixed-point. Read+reset via pf_take_stats().
+pub static PF_EQUAL_N: AtomicU64 = AtomicU64::new(0);
+pub static PF_EQUAL_Q: AtomicU64 = AtomicU64::new(0);
+pub static PF_CROSS_N: AtomicU64 = AtomicU64::new(0);
+pub static PF_CROSS_Q: AtomicU64 = AtomicU64::new(0);
+pub static PF_BEST_N: AtomicU64 = AtomicU64::new(0);
+pub static PF_BEST_Q: AtomicU64 = AtomicU64::new(0);
+// For orders that fill via the EQUAL (same-price/queue) path: the USD amount that was
+// queued AHEAD of us when the order was placed (front_q at placement = visible level qty
+// * price), summed and counted ONCE per order (on its first EQUAL fill). avg = USD/N.
+pub static PF_EQ_FRONT_USD_CENTS: AtomicU64 = AtomicU64::new(0);
+pub static PF_EQ_FRONT_N: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn pf_record(n: &AtomicU64, q: &AtomicU64, qty: f64) {
+    n.fetch_add(1, AtomicOrd::Relaxed);
+    q.fetch_add((qty * 1000.0) as u64, AtomicOrd::Relaxed);
+}
+
+/// Read and reset the fill-path counters:
+/// `[equal_n, equal_q*1000, cross_n, cross_q*1000, best_n, best_q*1000,
+///   eq_front_usd*100, eq_front_n]`.
+pub fn pf_take_stats() -> [u64; 8] {
+    [
+        PF_EQUAL_N.swap(0, AtomicOrd::Relaxed),
+        PF_EQUAL_Q.swap(0, AtomicOrd::Relaxed),
+        PF_CROSS_N.swap(0, AtomicOrd::Relaxed),
+        PF_CROSS_Q.swap(0, AtomicOrd::Relaxed),
+        PF_BEST_N.swap(0, AtomicOrd::Relaxed),
+        PF_BEST_Q.swap(0, AtomicOrd::Relaxed),
+        PF_EQ_FRONT_USD_CENTS.swap(0, AtomicOrd::Relaxed),
+        PF_EQ_FRONT_N.swap(0, AtomicOrd::Relaxed),
+    ]
+}
 
 use crate::{
     backtest::{
@@ -96,6 +137,8 @@ where
     queue_model: QM,
 
     filled_orders: Vec<OrderId>,
+    // instrumentation: order_id -> USD queued ahead of us at placement (front_q * price)
+    front_usd: HashMap<OrderId, f64>,
 }
 
 impl<AT, LM, QM, MD, FM> PartialFillExchange<AT, LM, QM, MD, FM>
@@ -122,6 +165,7 @@ where
             state,
             queue_model,
             filled_orders: Default::default(),
+            front_usd: Default::default(),
         }
     }
 
@@ -129,36 +173,57 @@ where
         &mut self,
         order: &mut Order,
         price_tick: i64,
-        qty: f64,
+        remaining: &mut f64,
         timestamp: i64,
     ) -> Result<(), BacktestError> {
         match order.price_tick.cmp(&price_tick) {
             Ordering::Greater => {}
             Ordering::Less => {
-                self.filled_orders.push(order.order_id);
-                return self.fill::<true>(
-                    order,
-                    timestamp,
-                    true,
-                    order.price_tick,
-                    order.leaves_qty,
-                );
+                // Trade printed strictly through our price. We are marketable here, but can
+                // fill at most the quantity that ACTUALLY traded (the shared `remaining`
+                // budget for this print) -- a small print must NOT fill the whole resting
+                // order, and the budget is consumed in price priority across orders.
+                let exec_qty = order.leaves_qty.min(*remaining);
+                if exec_qty > 0.0 {
+                    *remaining -= exec_qty;
+                    pf_record(&PF_CROSS_N, &PF_CROSS_Q, exec_qty);
+                    self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty)?;
+                    // Schedule removal off the AUTHORITATIVE lot-rounded status fill() sets,
+                    // not exec_qty>=leaves: a sub-lot budget cap can leave exec_qty just under
+                    // leaves yet round the remainder to zero (-> Filled). The old exact check
+                    // missed that, leaving a Filled order resting -> the next trade re-fills it
+                    // -> InvalidOrderStatus (elapse ret 14, run halts mid-day).
+                    if order.status == Status::Filled {
+                        self.filled_orders.push(order.order_id);
+                    }
+                    return Ok(());
+                }
             }
             Ordering::Equal => {
-                // Updates the order's queue position.
-                self.queue_model.trade(order, qty, &self.depth);
+                // Updates the order's queue position using the qty still available.
+                self.queue_model.trade(order, *remaining, &self.depth);
                 let filled_qty = self.queue_model.is_filled(order, &self.depth);
                 if filled_qty > 0.0 {
                     // q_ahead is negative since is_filled is true and its value represents the
                     // executable quantity of this order after execution in the queue ahead of this
-                    // order.
-                    let exec_qty = if filled_qty > order.leaves_qty {
-                        self.filled_orders.push(order.order_id);
-                        order.leaves_qty
-                    } else {
-                        filled_qty
-                    };
-                    return self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty);
+                    // order. Still cap by the remaining traded budget.
+                    let exec_qty = filled_qty.min(order.leaves_qty).min(*remaining);
+                    if exec_qty > 0.0 {
+                        *remaining -= exec_qty;
+                        pf_record(&PF_EQUAL_N, &PF_EQUAL_Q, exec_qty);
+                        if let Some(u) = self.front_usd.remove(&order.order_id) {
+                            PF_EQ_FRONT_USD_CENTS.fetch_add((u * 100.0) as u64, AtomicOrd::Relaxed);
+                            PF_EQ_FRONT_N.fetch_add(1, AtomicOrd::Relaxed);
+                        }
+                        self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty)?;
+                        // Schedule removal off fill()'s authoritative lot-rounded status (see
+                        // the cross-branch note): a sub-lot remainder rounds to Filled even when
+                        // exec_qty < leaves, and an unremoved Filled order halts the next trade.
+                        if order.status == Status::Filled {
+                            self.filled_orders.push(order.order_id);
+                        }
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -169,36 +234,56 @@ where
         &mut self,
         order: &mut Order,
         price_tick: i64,
-        qty: f64,
+        remaining: &mut f64,
         timestamp: i64,
     ) -> Result<(), BacktestError> {
         match order.price_tick.cmp(&price_tick) {
             Ordering::Greater => {
-                self.filled_orders.push(order.order_id);
-                return self.fill::<true>(
-                    order,
-                    timestamp,
-                    true,
-                    order.price_tick,
-                    order.leaves_qty,
-                );
+                // Trade printed strictly through our price: fill at most the qty that
+                // actually traded (shared `remaining` budget, price priority), not the
+                // whole resting order.
+                let exec_qty = order.leaves_qty.min(*remaining);
+                if exec_qty > 0.0 {
+                    *remaining -= exec_qty;
+                    pf_record(&PF_CROSS_N, &PF_CROSS_Q, exec_qty);
+                    self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty)?;
+                    // Schedule removal off the AUTHORITATIVE lot-rounded status fill() sets,
+                    // not exec_qty>=leaves: a sub-lot budget cap can leave exec_qty just under
+                    // leaves yet round the remainder to zero (-> Filled). The old exact check
+                    // missed that, leaving a Filled order resting -> the next trade re-fills it
+                    // -> InvalidOrderStatus (elapse ret 14, run halts mid-day).
+                    if order.status == Status::Filled {
+                        self.filled_orders.push(order.order_id);
+                    }
+                    return Ok(());
+                }
             }
             Ordering::Less => {}
             Ordering::Equal => {
-                // Updates the order's queue position.
-                self.queue_model.trade(order, qty, &self.depth);
+                // Updates the order's queue position using the qty still available.
+                self.queue_model.trade(order, *remaining, &self.depth);
                 let filled_qty = self.queue_model.is_filled(order, &self.depth);
                 if filled_qty > 0.0 {
                     // q_ahead is negative since is_filled is true and its value represents the
                     // executable quantity of this order after execution in the queue ahead of this
-                    // order.
-                    let exec_qty = if filled_qty > order.leaves_qty {
-                        self.filled_orders.push(order.order_id);
-                        order.leaves_qty
-                    } else {
-                        filled_qty
-                    };
-                    return self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty);
+                    // order. Still cap by the remaining traded budget.
+                    let exec_qty = filled_qty.min(order.leaves_qty).min(*remaining);
+                    if exec_qty > 0.0 {
+                        *remaining -= exec_qty;
+                        pf_record(&PF_EQUAL_N, &PF_EQUAL_Q, exec_qty);
+                        if let Some(u) = self.front_usd.remove(&order.order_id) {
+                            PF_EQ_FRONT_USD_CENTS.fetch_add((u * 100.0) as u64, AtomicOrd::Relaxed);
+                            PF_EQ_FRONT_N.fetch_add(1, AtomicOrd::Relaxed);
+                        }
+                        self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty)?;
+                        // Schedule removal off fill()'s authoritative lot-rounded status (see
+                        // the cross-branch note): a sub-lot remainder rounds to Filled even when
+                        // exec_qty < leaves, and an unremoved Filled order halts the next trade.
+                        if order.status == Status::Filled {
+                            self.filled_orders.push(order.order_id);
+                        }
+                        return Ok(());
+                    }
                 }
             }
         }
@@ -248,7 +333,13 @@ where
         if !self.filled_orders.is_empty() {
             let mut orders = self.orders.borrow_mut();
             for order_id in self.filled_orders.drain(..) {
-                let order = orders.remove(&order_id).unwrap();
+                // Defensive: an order may already be gone (e.g. removed by a prior
+                // path); skip rather than panic on unwrap (would crash the process).
+                let order = match orders.remove(&order_id) {
+                    Some(o) => o,
+                    None => continue,
+                };
+                self.front_usd.remove(&order_id);
                 if order.side == Side::Buy {
                     self.buy_orders
                         .get_mut(&order.price_tick)
@@ -305,6 +396,7 @@ where
                 for (_, order) in orders_borrowed.iter_mut() {
                     if order.side == Side::Sell && order.price_tick <= new_best_tick {
                         self.filled_orders.push(order.order_id);
+                        pf_record(&PF_BEST_N, &PF_BEST_Q, order.leaves_qty);
                         self.fill::<true>(
                             order,
                             timestamp,
@@ -320,6 +412,7 @@ where
                         for order_id in order_ids.clone().iter() {
                             self.filled_orders.push(*order_id);
                             let order = orders_borrowed.get_mut(order_id).unwrap();
+                            pf_record(&PF_BEST_N, &PF_BEST_Q, order.leaves_qty);
                             self.fill::<true>(
                                 order,
                                 timestamp,
@@ -353,6 +446,7 @@ where
                 for (_, order) in orders_borrowed.iter_mut() {
                     if order.side == Side::Buy && order.price_tick >= new_best_tick {
                         self.filled_orders.push(order.order_id);
+                        pf_record(&PF_BEST_N, &PF_BEST_Q, order.leaves_qty);
                         self.fill::<true>(
                             order,
                             timestamp,
@@ -368,6 +462,7 @@ where
                         for order_id in order_ids.clone().iter() {
                             self.filled_orders.push(*order_id);
                             let order = orders_borrowed.get_mut(order_id).unwrap();
+                            pf_record(&PF_BEST_N, &PF_BEST_Q, order.leaves_qty);
                             self.fill::<true>(
                                 order,
                                 timestamp,
@@ -384,6 +479,12 @@ where
         Ok(())
     }
 
+    // Taker walks below (FOK/IOC/GTC/Market) use fill::<true> so EVERY piece makes a response
+    // carrying its own exec_price/exec_qty. The single post-ack echo only reports the LAST
+    // piece in exec_qty, which starved the local fill accounting of all earlier pieces (and an
+    // IOC that partially fills then expires reported Status::Expired -> zero was accounted).
+    // The local side de-duplicates via cumulative-delta accounting, so the extra terminal echo
+    // is harmless.
     fn ack_new(&mut self, order: &mut Order, timestamp: i64) -> Result<(), BacktestError> {
         if self.orders.borrow().contains_key(&order.order_id) {
             return Err(BacktestError::OrderIdExist);
@@ -419,7 +520,7 @@ where
                                         let qty = self.depth.ask_qty_at_tick(t);
                                         if qty > 0.0 {
                                             let exec_qty = qty.min(order.leaves_qty);
-                                            self.fill::<false>(
+                                            self.fill::<true>(
                                                 order, timestamp, false, t, exec_qty,
                                             )?;
                                             if order.status == Status::Filled {
@@ -440,7 +541,7 @@ where
                                     let qty = self.depth.ask_qty_at_tick(t);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
-                                        self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                                        self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -456,7 +557,7 @@ where
                                     let qty = self.depth.ask_qty_at_tick(t);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
-                                        self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                                        self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -468,7 +569,7 @@ where
                                 // though it simulates partial fill, if the order size is not small enough,
                                 // it introduces unreality.
                                 let (price_tick, leaves_qty) = (order.price_tick, order.leaves_qty);
-                                self.fill::<false>(order, timestamp, false, price_tick, leaves_qty)
+                                self.fill::<true>(order, timestamp, false, price_tick, leaves_qty)
                             }
                             TimeInForce::Unsupported => Err(BacktestError::InvalidOrderRequest),
                         }
@@ -477,6 +578,13 @@ where
                             TimeInForce::GTC | TimeInForce::GTX => {
                                 // Initializes the order's queue position.
                                 self.queue_model.new_order(order, &self.depth);
+                                // instrumentation: USD queued ahead of us at placement
+                                self.front_usd.insert(
+                                    order.order_id,
+                                    self.depth.bid_qty_at_tick(order.price_tick)
+                                        * order.price_tick as f64
+                                        * self.depth.tick_size(),
+                                );
                                 order.status = Status::New;
                                 // The exchange accepts this order.
                                 self.buy_orders
@@ -505,7 +613,7 @@ where
                         let qty = self.depth.ask_qty_at_tick(t);
                         if qty > 0.0 {
                             let exec_qty = qty.min(order.leaves_qty);
-                            self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                            self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                         }
                         if order.status == Status::Filled {
                             return Ok(());
@@ -547,7 +655,7 @@ where
                                         let qty = self.depth.bid_qty_at_tick(t);
                                         if qty > 0.0 {
                                             let exec_qty = qty.min(order.leaves_qty);
-                                            self.fill::<false>(
+                                            self.fill::<true>(
                                                 order, timestamp, false, t, exec_qty,
                                             )?;
                                             if order.status == Status::Filled {
@@ -568,7 +676,7 @@ where
                                     let qty = self.depth.bid_qty_at_tick(t);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
-                                        self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                                        self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -584,7 +692,7 @@ where
                                     let qty = self.depth.bid_qty_at_tick(t);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
-                                        self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                                        self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -596,7 +704,7 @@ where
                                 // though it simulates partial fill, if the order size is not small enough,
                                 // it introduces unreality.
                                 let (price_tick, leaves_qty) = (order.price_tick, order.leaves_qty);
-                                self.fill::<false>(order, timestamp, false, price_tick, leaves_qty)
+                                self.fill::<true>(order, timestamp, false, price_tick, leaves_qty)
                             }
                             _ => {
                                 unreachable!();
@@ -607,6 +715,13 @@ where
                             TimeInForce::GTC | TimeInForce::GTX => {
                                 // Initializes the order's queue position.
                                 self.queue_model.new_order(order, &self.depth);
+                                // instrumentation: USD queued ahead of us at placement
+                                self.front_usd.insert(
+                                    order.order_id,
+                                    self.depth.ask_qty_at_tick(order.price_tick)
+                                        * order.price_tick as f64
+                                        * self.depth.tick_size(),
+                                );
                                 order.status = Status::New;
                                 // The exchange accepts this order.
                                 self.sell_orders
@@ -636,7 +751,7 @@ where
                         let qty = self.depth.bid_qty_at_tick(t);
                         if qty > 0.0 {
                             let exec_qty = qty.min(order.leaves_qty);
-                            self.fill::<false>(order, timestamp, false, t, exec_qty)?;
+                            self.fill::<true>(order, timestamp, false, t, exec_qty)?;
                         }
                         if order.status == Status::Filled {
                             return Ok(());
@@ -665,6 +780,7 @@ where
 
         let exch_order = exch_order.unwrap();
         let _ = std::mem::replace(order, exch_order);
+        self.front_usd.remove(&order.order_id);
 
         // Deletes the order.
         if order.side == Side::Buy {
@@ -769,53 +885,47 @@ where
             }
         } else if event.is(EXCH_BUY_TRADE_EVENT) {
             let price_tick = (event.px / self.depth.tick_size()).round() as i64;
-            let qty = event.qty;
+            // The print's qty is a SHARED budget consumed across the sell orders it
+            // reaches, in price priority (best ask / lowest price first). A small print
+            // can therefore only fill up to its actual size -- not every crossed order in
+            // full.
+            let mut remaining = event.qty;
             {
                 let orders = self.orders.clone();
                 let mut orders_borrowed = orders.borrow_mut();
-                if self.depth.best_bid_tick() == INVALID_MIN
-                    || (orders_borrowed.len() as i64) < price_tick - self.depth.best_bid_tick()
-                {
-                    for (_, order) in orders_borrowed.iter_mut() {
-                        if order.side == Side::Sell {
-                            self.check_if_sell_filled(order, price_tick, qty, event.exch_ts)?;
-                        }
+                let mut targets: Vec<(i64, OrderId)> = orders_borrowed
+                    .values()
+                    .filter(|o| o.side == Side::Sell && o.price_tick <= price_tick)
+                    .map(|o| (o.price_tick, o.order_id))
+                    .collect();
+                targets.sort_unstable();                 // ascending price: lowest ask first
+                for (_, order_id) in targets {
+                    if remaining <= 0.0 {
+                        break;
                     }
-                } else {
-                    for t in (self.depth.best_bid_tick() + 1)..=price_tick {
-                        if let Some(order_ids) = self.sell_orders.get(&t) {
-                            for order_id in order_ids.clone().iter() {
-                                let order = orders_borrowed.get_mut(order_id).unwrap();
-                                self.check_if_sell_filled(order, price_tick, qty, event.exch_ts)?;
-                            }
-                        }
-                    }
+                    let order = orders_borrowed.get_mut(&order_id).unwrap();
+                    self.check_if_sell_filled(order, price_tick, &mut remaining, event.exch_ts)?;
                 }
             }
             self.remove_filled_orders();
         } else if event.is(EXCH_SELL_TRADE_EVENT) {
             let price_tick = (event.px / self.depth.tick_size()).round() as i64;
-            let qty = event.qty;
+            let mut remaining = event.qty;
             {
                 let orders = self.orders.clone();
                 let mut orders_borrowed = orders.borrow_mut();
-                if self.depth.best_ask_tick() == INVALID_MAX
-                    || (orders_borrowed.len() as i64) < self.depth.best_ask_tick() - price_tick
-                {
-                    for (_, order) in orders_borrowed.iter_mut() {
-                        if order.side == Side::Buy {
-                            self.check_if_buy_filled(order, price_tick, qty, event.exch_ts)?;
-                        }
+                let mut targets: Vec<(i64, OrderId)> = orders_borrowed
+                    .values()
+                    .filter(|o| o.side == Side::Buy && o.price_tick >= price_tick)
+                    .map(|o| (o.price_tick, o.order_id))
+                    .collect();
+                targets.sort_unstable_by(|a, b| b.0.cmp(&a.0)); // descending price: highest bid first
+                for (_, order_id) in targets {
+                    if remaining <= 0.0 {
+                        break;
                     }
-                } else {
-                    for t in (price_tick..self.depth.best_ask_tick()).rev() {
-                        if let Some(order_ids) = self.buy_orders.get(&t) {
-                            for order_id in order_ids.clone().iter() {
-                                let order = orders_borrowed.get_mut(order_id).unwrap();
-                                self.check_if_buy_filled(order, price_tick, qty, event.exch_ts)?;
-                            }
-                        }
-                    }
+                    let order = orders_borrowed.get_mut(&order_id).unwrap();
+                    self.check_if_buy_filled(order, price_tick, &mut remaining, event.exch_ts)?;
                 }
             }
             self.remove_filled_orders();

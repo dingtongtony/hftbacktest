@@ -7,6 +7,7 @@ use std::collections::HashMap;
 pub use local::Local;
 pub use nopartialfillexchange::NoPartialFillExchange;
 pub use partialfillexchange::PartialFillExchange;
+pub use partialfillexchange::pf_take_stats;
 
 mod l3_local;
 

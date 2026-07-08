@@ -502,7 +502,39 @@ fn _hftbacktest(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_roivec_livebot, m)?)?;
     m.add_class::<BacktestAsset>()?;
     m.add_class::<LiveInstrument>()?;
+    m.add_function(wrap_pyfunction!(partial_fill_path_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(pf_patch_version, m)?)?;
     Ok(())
+}
+
+/// Version of the custom partial-fill patch.
+/// 1 = budget-capped partial fills + halt fixes (2026-06).
+/// 2 = v1 + delta-based local fill accounting (kills cancel-reject phantom fills) +
+///     per-piece taker-walk responses (multi-level IOC/FOK/GTC/Market fills fully reach
+///     the local position/balance instead of only the last piece) (2026-07-02).
+#[pyfunction]
+pub fn pf_patch_version() -> u32 {
+    2
+}
+
+/// Read and RESET the PartialFillExchange fill-path counters since the last call:
+/// [equal_n, equal_qty, cross_n, cross_qty, best_n, best_qty, eq_front_usd_sum, eq_front_n].
+/// equal = same-price (queue-model-gated) fills, cross = trade-through-price, best = book-cross.
+/// Qty in lots. eq_front_usd_sum/eq_front_n = avg USD queued ahead of us at placement for
+/// orders that EQUAL-filled (counted once per order).
+#[pyfunction]
+pub fn partial_fill_path_stats() -> [f64; 8] {
+    let s = hftbacktest::backtest::proc::pf_take_stats();
+    [
+        s[0] as f64,
+        s[1] as f64 / 1000.0,
+        s[2] as f64,
+        s[3] as f64 / 1000.0,
+        s[4] as f64,
+        s[5] as f64 / 1000.0,
+        s[6] as f64 / 100.0,
+        s[7] as f64,
+    ]
 }
 
 type LogProbQueueModelFunc = LogProbQueueFunc;
