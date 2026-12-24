@@ -236,6 +236,8 @@ pub fn build_asset(input: TokenStream) -> TokenStream {
                             quote! {
                                 #asset.consume_liquidity,
                                 #asset.recovery_half_life,
+                                #asset.fast_share,
+                                #asset.fast_half_life,
                             }
                         } else {
                             quote! {}

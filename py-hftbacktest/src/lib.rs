@@ -123,6 +123,8 @@ pub struct BacktestAsset {
     parallel_load: bool,
     consume_liquidity: bool,
     recovery_half_life: i64,
+    fast_share: f64,
+    fast_half_life: i64,
 }
 
 unsafe impl Send for BacktestAsset {}
@@ -156,6 +158,8 @@ impl BacktestAsset {
             parallel_load: true,
             consume_liquidity: false,
             recovery_half_life: 0,
+            fast_share: 0.0,
+            fast_half_life: 0,
         }
     }
 
@@ -457,14 +461,34 @@ impl BacktestAsset {
     ///     recovery_half_life: Nanoseconds after which half of the taken quantity is assumed
     ///         to have been refilled at its price level. ``0`` (the default) means it comes
     ///         back only when the replayed feed empties or recreates the level.
-    #[pyo3(signature = (recovery_half_life=0))]
+    ///     fast_share: Share (0 to 1) of every taken quantity that is refilled quickly, with
+    ///         ``fast_half_life`` instead of ``recovery_half_life``. Real books refill at two
+    ///         speeds: part of a taken level is re-quoted within a second.
+    ///     fast_half_life: Half-life in nanoseconds of the fast share; needed when
+    ///         ``fast_share`` is above zero.
+    #[pyo3(signature = (recovery_half_life=0, fast_share=0.0, fast_half_life=0))]
     pub fn taker_liquidity_consumption(
         mut slf: PyRefMut<Self>,
         recovery_half_life: i64,
-    ) -> PyRefMut<Self> {
+        fast_share: f64,
+        fast_half_life: i64,
+    ) -> PyResult<PyRefMut<Self>> {
+        if recovery_half_life < 0 || fast_half_life < 0 {
+            return Err(PyErr::new::<PyValueError, _>("half-lives must not be negative."));
+        }
+        if !(0.0..=1.0).contains(&fast_share) {
+            return Err(PyErr::new::<PyValueError, _>("fast_share must be between 0 and 1."));
+        }
+        if fast_share > 0.0 && fast_half_life == 0 {
+            return Err(PyErr::new::<PyValueError, _>(
+                "fast_share needs a fast_half_life above zero.",
+            ));
+        }
         slf.consume_liquidity = true;
         slf.recovery_half_life = recovery_half_life;
-        slf
+        slf.fast_share = fast_share;
+        slf.fast_half_life = fast_half_life;
+        Ok(slf)
     }
 
     /// Sets the initial capacity of the vector storing the last market trades.
@@ -536,9 +560,11 @@ fn _hftbacktest(m: &Bound<'_, PyModule>) -> PyResult<()> {
 ///     the local position/balance instead of only the last piece) (2026-07-02).
 /// 3 = v2 + optional taker liquidity consumption, `BacktestAsset.taker_liquidity_consumption`
 ///     (off by default; results without it are unchanged) (2026-12-24).
+/// 4 = v3 + the taken quantity can recover at two speeds (`fast_share`, `fast_half_life`);
+///     without them v3 results are unchanged (2026-12-24).
 #[pyfunction]
 pub fn pf_patch_version() -> u32 {
-    3
+    4
 }
 
 /// Read and RESET the PartialFillExchange fill-path counters since the last call:

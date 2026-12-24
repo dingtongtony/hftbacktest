@@ -123,6 +123,9 @@ use crate::{
 /// - quantity the feed adds to a level is new liquidity and is fully available;
 /// - with `recovery_half_life > 0` (nanoseconds) the tally also decays exponentially in time,
 ///   modelling resting liquidity being refilled; `0` means it never recovers on its own;
+/// - refills measured on real books come at two speeds (part of a taken level is re-quoted
+///   within a second, the rest takes much longer), so a share `fast_share` of every taken
+///   quantity can decay with its own, shorter `fast_half_life` instead;
 /// - depth-clear events and the snapshot rows that follow them are feed resyncs, not market
 ///   activity, and never drop a tally.
 ///
@@ -165,15 +168,25 @@ where
     // displayed quantity (see the type-level docs).
     consume_liquidity: bool,
     recovery_half_life: i64,
+    fast_share: f64,
+    fast_half_life: i64,
     taken_ask: HashMap<i64, Taken>,
     taken_bid: HashMap<i64, Taken>,
 }
 
 /// Quantity our taker orders took at one price level, and when it was last brought up to date.
+/// `slow` recovers with `recovery_half_life` (or never), `fast` with `fast_half_life`.
 #[derive(Clone, Copy)]
 struct Taken {
-    qty: f64,
+    slow: f64,
+    fast: f64,
     timestamp: i64,
+}
+
+impl Taken {
+    fn qty(&self) -> f64 {
+        self.slow + self.fast
+    }
 }
 
 impl<AT, LM, QM, MD, FM> PartialFillExchange<AT, LM, QM, MD, FM>
@@ -187,8 +200,10 @@ where
     /// Constructs an instance of `PartialFillExchange`.
     ///
     /// `consume_liquidity` turns on the taker liquidity consumption described in the type-level
-    /// docs; `recovery_half_life` (nanoseconds, `0` = no recovery in time) only matters then.
-    /// `(false, 0)` is the stock behaviour.
+    /// docs; `recovery_half_life` (nanoseconds, `0` = no recovery in time), `fast_share`
+    /// (`0..=1`) and `fast_half_life` (nanoseconds) only matter then. `fast_share` is ignored
+    /// unless `fast_half_life > 0`. `(false, 0, 0.0, 0)` is the stock behaviour.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         depth: MD,
         state: State<AT, FM>,
@@ -196,7 +211,14 @@ where
         order_e2l: ExchToLocal<LM>,
         consume_liquidity: bool,
         recovery_half_life: i64,
+        fast_share: f64,
+        fast_half_life: i64,
     ) -> Self {
+        let fast_share = if fast_half_life > 0 && fast_share.is_finite() {
+            fast_share.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         Self {
             orders: Default::default(),
             buy_orders: Default::default(),
@@ -209,6 +231,8 @@ where
             front_usd: Default::default(),
             consume_liquidity,
             recovery_half_life: recovery_half_life.max(0),
+            fast_share,
+            fast_half_life: fast_half_life.max(0),
             taken_ask: Default::default(),
             taken_bid: Default::default(),
         }
@@ -227,6 +251,7 @@ where
             return shown;
         }
         let half_life = self.recovery_half_life;
+        let fast_half_life = self.fast_half_life;
         let lot_size = self.depth.lot_size();
         let taken = if ask {
             &mut self.taken_ask
@@ -236,12 +261,19 @@ where
         let Some(entry) = taken.get_mut(&price_tick) else {
             return shown;
         };
-        if half_life > 0 && timestamp > entry.timestamp {
+        if timestamp > entry.timestamp {
             let elapsed = (timestamp - entry.timestamp) as f64;
-            entry.qty *= 0.5f64.powf(elapsed / half_life as f64);
-            entry.timestamp = timestamp;
+            if half_life > 0 {
+                entry.slow *= 0.5f64.powf(elapsed / half_life as f64);
+            }
+            if fast_half_life > 0 && entry.fast > 0.0 {
+                entry.fast *= 0.5f64.powf(elapsed / fast_half_life as f64);
+            }
+            if half_life > 0 || fast_half_life > 0 {
+                entry.timestamp = timestamp;
+            }
         }
-        let taken_qty = entry.qty;
+        let taken_qty = entry.qty();
         if taken_qty < 0.5 * lot_size {
             // Less than half a lot left: the level has recovered. A decaying tally never
             // reaches zero by itself and would otherwise hold back one lot for good.
@@ -265,11 +297,14 @@ where
             &mut self.taken_bid
         };
         // `takeable` has just brought an existing entry up to `timestamp`.
+        let fast = qty * self.fast_share;
         let entry = taken.entry(price_tick).or_insert(Taken {
-            qty: 0.0,
+            slow: 0.0,
+            fast: 0.0,
             timestamp,
         });
-        entry.qty += qty;
+        entry.slow += qty - fast;
+        entry.fast += fast;
         entry.timestamp = timestamp;
     }
 
@@ -287,8 +322,15 @@ where
             // A snapshot row re-states a level after a feed resync; it is not a fresh level.
             if new_qty <= 0.0 || (prev_qty <= 0.0 && !snapshot) {
                 taken.remove(&price_tick);
-            } else if entry.qty > new_qty {
-                entry.qty = new_qty;
+            } else if entry.qty() > new_qty {
+                if entry.fast > 0.0 {
+                    // Keep the two parts in proportion.
+                    let scale = new_qty / entry.qty();
+                    entry.slow *= scale;
+                    entry.fast *= scale;
+                } else {
+                    entry.slow = new_qty;
+                }
             }
         }
     }
