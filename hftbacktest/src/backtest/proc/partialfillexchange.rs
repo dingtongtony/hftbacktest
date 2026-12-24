@@ -110,6 +110,27 @@ use crate::{
 /// the best price and quantity do not change due to your execution. Be aware that this may cause
 /// unrealistic fill simulations if you attempt to execute a large quantity.
 ///
+/// **Taker liquidity consumption (optional, off by default)**
+/// A replayed book never shows what our own taker orders removed from it, so by default every
+/// taker order can take the same displayed quantity again. With `consume_liquidity` on, each
+/// price level keeps a tally of what our takers already took there and a walk can take only
+/// `displayed - tally`:
+///
+/// - a feed update that lowers the displayed quantity below the tally caps the tally (others
+///   took or pulled the rest; we cannot have taken more than is shown);
+/// - a feed update that empties the level, or creates it anew, drops the tally (what shows up
+///   afterwards is new liquidity);
+/// - quantity the feed adds to a level is new liquidity and is fully available;
+/// - with `recovery_half_life > 0` (nanoseconds) the tally also decays exponentially in time,
+///   modelling resting liquidity being refilled; `0` means it never recovers on its own;
+/// - depth-clear events and the snapshot rows that follow them are feed resyncs, not market
+///   activity, and never drop a tally.
+///
+/// With consumption on, a marketable GTC order takes what is takeable up to its limit and the
+/// rest expires (as an IOC would): the remainder cannot rest in a book it would have changed.
+/// Only the exchange side is adjusted; the local depth the strategy reads is still the replayed
+/// feed.
+///
 /// **General Comment**
 /// Simulating partial fills accurately can be challenging, as they may indicate potential market
 /// impact. The rule of thumb is to ensure that your backtesting results align with your live
@@ -139,6 +160,20 @@ where
     filled_orders: Vec<OrderId>,
     // instrumentation: order_id -> USD queued ahead of us at placement (front_q * price)
     front_usd: HashMap<OrderId, f64>,
+
+    // Taker liquidity consumption: per price tick, what our own taker orders took from the
+    // displayed quantity (see the type-level docs).
+    consume_liquidity: bool,
+    recovery_half_life: i64,
+    taken_ask: HashMap<i64, Taken>,
+    taken_bid: HashMap<i64, Taken>,
+}
+
+/// Quantity our taker orders took at one price level, and when it was last brought up to date.
+#[derive(Clone, Copy)]
+struct Taken {
+    qty: f64,
+    timestamp: i64,
 }
 
 impl<AT, LM, QM, MD, FM> PartialFillExchange<AT, LM, QM, MD, FM>
@@ -150,11 +185,17 @@ where
     FM: FeeModel,
 {
     /// Constructs an instance of `PartialFillExchange`.
+    ///
+    /// `consume_liquidity` turns on the taker liquidity consumption described in the type-level
+    /// docs; `recovery_half_life` (nanoseconds, `0` = no recovery in time) only matters then.
+    /// `(false, 0)` is the stock behaviour.
     pub fn new(
         depth: MD,
         state: State<AT, FM>,
         queue_model: QM,
         order_e2l: ExchToLocal<LM>,
+        consume_liquidity: bool,
+        recovery_half_life: i64,
     ) -> Self {
         Self {
             orders: Default::default(),
@@ -166,6 +207,89 @@ where
             queue_model,
             filled_orders: Default::default(),
             front_usd: Default::default(),
+            consume_liquidity,
+            recovery_half_life: recovery_half_life.max(0),
+            taken_ask: Default::default(),
+            taken_bid: Default::default(),
+        }
+    }
+
+    /// Quantity a taker order arriving at `timestamp` can take at `price_tick` on the ask
+    /// (`ask == true`) or bid side: the displayed quantity less what our own takers already
+    /// took there, to the nearest whole lot.
+    fn takeable(&mut self, ask: bool, price_tick: i64, timestamp: i64) -> f64 {
+        let shown = if ask {
+            self.depth.ask_qty_at_tick(price_tick)
+        } else {
+            self.depth.bid_qty_at_tick(price_tick)
+        };
+        if !self.consume_liquidity {
+            return shown;
+        }
+        let half_life = self.recovery_half_life;
+        let lot_size = self.depth.lot_size();
+        let taken = if ask {
+            &mut self.taken_ask
+        } else {
+            &mut self.taken_bid
+        };
+        let Some(entry) = taken.get_mut(&price_tick) else {
+            return shown;
+        };
+        if half_life > 0 && timestamp > entry.timestamp {
+            let elapsed = (timestamp - entry.timestamp) as f64;
+            entry.qty *= 0.5f64.powf(elapsed / half_life as f64);
+            entry.timestamp = timestamp;
+        }
+        let taken_qty = entry.qty;
+        if taken_qty < 0.5 * lot_size {
+            // Less than half a lot left: the level has recovered. A decaying tally never
+            // reaches zero by itself and would otherwise hold back one lot for good.
+            taken.remove(&price_tick);
+            return shown;
+        }
+        // Whole lots only, to the nearest lot: a decayed tally is not a multiple of the lot,
+        // and rounding down would hold back up to one lot more than was taken.
+        let lots = ((shown - taken_qty) / lot_size).round();
+        lots.max(0.0) * lot_size
+    }
+
+    /// Records that a taker order took `qty` at `price_tick`.
+    fn take(&mut self, ask: bool, price_tick: i64, qty: f64, timestamp: i64) {
+        if !self.consume_liquidity || qty <= 0.0 {
+            return;
+        }
+        let taken = if ask {
+            &mut self.taken_ask
+        } else {
+            &mut self.taken_bid
+        };
+        // `takeable` has just brought an existing entry up to `timestamp`.
+        let entry = taken.entry(price_tick).or_insert(Taken {
+            qty: 0.0,
+            timestamp,
+        });
+        entry.qty += qty;
+        entry.timestamp = timestamp;
+    }
+
+    /// Reconciles the tally at `price_tick` with a feed update of that level.
+    fn on_feed_qty(&mut self, ask: bool, price_tick: i64, prev_qty: f64, new_qty: f64, snapshot: bool) {
+        let taken = if ask {
+            &mut self.taken_ask
+        } else {
+            &mut self.taken_bid
+        };
+        if taken.is_empty() {
+            return;
+        }
+        if let Some(entry) = taken.get_mut(&price_tick) {
+            // A snapshot row re-states a level after a feed resync; it is not a fresh level.
+            if new_qty <= 0.0 || (prev_qty <= 0.0 && !snapshot) {
+                taken.remove(&price_tick);
+            } else if entry.qty > new_qty {
+                entry.qty = new_qty;
+            }
         }
     }
 
@@ -507,7 +631,7 @@ where
                                 let mut execute = false;
                                 let mut cum_qty = 0f64;
                                 for t in self.depth.best_ask_tick()..=order.price_tick {
-                                    cum_qty += self.depth.ask_qty_at_tick(t);
+                                    cum_qty += self.takeable(true, t, timestamp);
                                     if (cum_qty / self.depth.lot_size()).round()
                                         >= (order.qty / self.depth.lot_size()).round()
                                     {
@@ -517,12 +641,13 @@ where
                                 }
                                 if execute {
                                     for t in self.depth.best_ask_tick()..=order.price_tick {
-                                        let qty = self.depth.ask_qty_at_tick(t);
+                                        let qty = self.takeable(true, t, timestamp);
                                         if qty > 0.0 {
                                             let exec_qty = qty.min(order.leaves_qty);
                                             self.fill::<true>(
                                                 order, timestamp, false, t, exec_qty,
                                             )?;
+                                            self.take(true, t, exec_qty, timestamp);
                                             if order.status == Status::Filled {
                                                 return Ok(());
                                             }
@@ -538,10 +663,11 @@ where
                             TimeInForce::IOC => {
                                 // The order must be executed immediately.
                                 for t in self.depth.best_ask_tick()..=order.price_tick {
-                                    let qty = self.depth.ask_qty_at_tick(t);
+                                    let qty = self.takeable(true, t, timestamp);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
                                         self.fill::<true>(order, timestamp, false, t, exec_qty)?;
+                                        self.take(true, t, exec_qty, timestamp);
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -552,12 +678,21 @@ where
                                 Ok(())
                             }
                             TimeInForce::GTC => {
-                                // Takes the market.
-                                for t in self.depth.best_ask_tick()..order.price_tick {
-                                    let qty = self.depth.ask_qty_at_tick(t);
+                                // Takes the market. The stock walk stops one tick short of
+                                // the limit because the rest fills at the limit below; with
+                                // consumption on nothing fills below, so the limit tick is
+                                // walked too.
+                                let end_tick = if self.consume_liquidity {
+                                    order.price_tick + 1
+                                } else {
+                                    order.price_tick
+                                };
+                                for t in self.depth.best_ask_tick()..end_tick {
+                                    let qty = self.takeable(true, t, timestamp);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
                                         self.fill::<true>(order, timestamp, false, t, exec_qty)?;
+                                        self.take(true, t, exec_qty, timestamp);
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -568,6 +703,13 @@ where
                                 // market depth during backtesting based on market-data replay. So, even
                                 // though it simulates partial fill, if the order size is not small enough,
                                 // it introduces unreality.
+                                if self.consume_liquidity {
+                                    // Filling the rest in full would hand out liquidity that
+                                    // is not there; it expires instead.
+                                    order.status = Status::Expired;
+                                    order.exch_timestamp = timestamp;
+                                    return Ok(());
+                                }
                                 let (price_tick, leaves_qty) = (order.price_tick, order.leaves_qty);
                                 self.fill::<true>(order, timestamp, false, price_tick, leaves_qty)
                             }
@@ -610,10 +752,11 @@ where
                 OrdType::Market => {
                     // todo: set the proper upper bound.
                     for t in self.depth.best_ask_tick()..(self.depth.best_ask_tick() + 100) {
-                        let qty = self.depth.ask_qty_at_tick(t);
+                        let qty = self.takeable(true, t, timestamp);
                         if qty > 0.0 {
                             let exec_qty = qty.min(order.leaves_qty);
                             self.fill::<true>(order, timestamp, false, t, exec_qty)?;
+                            self.take(true, t, exec_qty, timestamp);
                         }
                         if order.status == Status::Filled {
                             return Ok(());
@@ -642,7 +785,7 @@ where
                                 let mut execute = false;
                                 let mut cum_qty = 0f64;
                                 for t in (order.price_tick..=self.depth.best_bid_tick()).rev() {
-                                    cum_qty += self.depth.bid_qty_at_tick(t);
+                                    cum_qty += self.takeable(false, t, timestamp);
                                     if (cum_qty / self.depth.lot_size()).round()
                                         >= (order.qty / self.depth.lot_size()).round()
                                     {
@@ -652,12 +795,13 @@ where
                                 }
                                 if execute {
                                     for t in (order.price_tick..=self.depth.best_bid_tick()).rev() {
-                                        let qty = self.depth.bid_qty_at_tick(t);
+                                        let qty = self.takeable(false, t, timestamp);
                                         if qty > 0.0 {
                                             let exec_qty = qty.min(order.leaves_qty);
                                             self.fill::<true>(
                                                 order, timestamp, false, t, exec_qty,
                                             )?;
+                                            self.take(false, t, exec_qty, timestamp);
                                             if order.status == Status::Filled {
                                                 return Ok(());
                                             }
@@ -673,10 +817,11 @@ where
                             TimeInForce::IOC => {
                                 // The order must be executed immediately.
                                 for t in (order.price_tick..=self.depth.best_bid_tick()).rev() {
-                                    let qty = self.depth.bid_qty_at_tick(t);
+                                    let qty = self.takeable(false, t, timestamp);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
                                         self.fill::<true>(order, timestamp, false, t, exec_qty)?;
+                                        self.take(false, t, exec_qty, timestamp);
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -689,10 +834,11 @@ where
                             TimeInForce::GTC => {
                                 // Takes the market.
                                 for t in (order.price_tick..=self.depth.best_bid_tick()).rev() {
-                                    let qty = self.depth.bid_qty_at_tick(t);
+                                    let qty = self.takeable(false, t, timestamp);
                                     if qty > 0.0 {
                                         let exec_qty = qty.min(order.leaves_qty);
                                         self.fill::<true>(order, timestamp, false, t, exec_qty)?;
+                                        self.take(false, t, exec_qty, timestamp);
                                     }
                                     if order.status == Status::Filled {
                                         return Ok(());
@@ -703,6 +849,13 @@ where
                                 // market depth during backtesting based on market-data replay. So, even
                                 // though it simulates partial fill, if the order size is not small enough,
                                 // it introduces unreality.
+                                if self.consume_liquidity {
+                                    // Filling the rest in full would hand out liquidity that
+                                    // is not there; it expires instead.
+                                    order.status = Status::Expired;
+                                    order.exch_timestamp = timestamp;
+                                    return Ok(());
+                                }
                                 let (price_tick, leaves_qty) = (order.price_tick, order.leaves_qty);
                                 self.fill::<true>(order, timestamp, false, price_tick, leaves_qty)
                             }
@@ -748,10 +901,11 @@ where
                     // todo: set the proper lower bound.
                     for t in ((self.depth.best_bid_tick() - 100)..=self.depth.best_bid_tick()).rev()
                     {
-                        let qty = self.depth.bid_qty_at_tick(t);
+                        let qty = self.takeable(false, t, timestamp);
                         if qty > 0.0 {
                             let exec_qty = qty.min(order.leaves_qty);
                             self.fill::<true>(order, timestamp, false, t, exec_qty)?;
+                            self.take(false, t, exec_qty, timestamp);
                         }
                         if order.status == Status::Filled {
                             return Ok(());
@@ -871,6 +1025,10 @@ where
             let (price_tick, prev_best_bid_tick, best_bid_tick, prev_qty, new_qty, timestamp) =
                 self.depth
                     .update_bid_depth(event.px, event.qty, event.exch_ts);
+            if self.consume_liquidity {
+                let snapshot = event.is(EXCH_BID_DEPTH_SNAPSHOT_EVENT);
+                self.on_feed_qty(false, price_tick, prev_qty, new_qty, snapshot);
+            }
             self.on_bid_qty_chg(price_tick, prev_qty, new_qty);
             if best_bid_tick > prev_best_bid_tick {
                 self.on_best_bid_update(prev_best_bid_tick, best_bid_tick, timestamp)?;
@@ -879,6 +1037,10 @@ where
             let (price_tick, prev_best_ask_tick, best_ask_tick, prev_qty, new_qty, timestamp) =
                 self.depth
                     .update_ask_depth(event.px, event.qty, event.exch_ts);
+            if self.consume_liquidity {
+                let snapshot = event.is(EXCH_ASK_DEPTH_SNAPSHOT_EVENT);
+                self.on_feed_qty(true, price_tick, prev_qty, new_qty, snapshot);
+            }
             self.on_ask_qty_chg(price_tick, prev_qty, new_qty);
             if best_ask_tick < prev_best_ask_tick {
                 self.on_best_ask_update(prev_best_ask_tick, best_ask_tick, timestamp)?;

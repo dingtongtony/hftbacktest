@@ -231,6 +231,15 @@ pub fn build_asset(input: TokenStream) -> TokenStream {
                         } else {
                             (Ident::new("Local", Span::call_site()), em_ident.clone())
                         };
+                        // Only PartialFillExchange models taker liquidity consumption.
+                        let exch_extra_args = if !l3 && em_ident == "PartialFillExchange" {
+                            quote! {
+                                #asset.consume_liquidity,
+                                #asset.recovery_half_life,
+                            }
+                        } else {
+                            quote! {}
+                        };
 
                         let depth_construct = match marketdepth.to_string().as_str() {
                             "HashMapMarketDepth" => {
@@ -318,6 +327,7 @@ pub fn build_asset(input: TokenStream) -> TokenStream {
                                 State::new(asset_type, fee_model.clone()),
                                 queue_model,
                                 order_e2l,
+                                #exch_extra_args
                             ));
 
                             Asset {

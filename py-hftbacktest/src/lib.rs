@@ -121,6 +121,8 @@ pub struct BacktestAsset {
     fee_model: FeeModel,
     latency_offset: i64,
     parallel_load: bool,
+    consume_liquidity: bool,
+    recovery_half_life: i64,
 }
 
 unsafe impl Send for BacktestAsset {}
@@ -152,6 +154,8 @@ impl BacktestAsset {
             },
             latency_offset: 0,
             parallel_load: true,
+            consume_liquidity: false,
+            recovery_half_life: 0,
         }
     }
 
@@ -445,6 +449,24 @@ impl BacktestAsset {
         slf
     }
 
+    /// Makes this asset's own taker orders use up the book liquidity they take, so a later
+    /// taker order cannot take the same displayed quantity again. Needs the partial-fill
+    /// exchange model; building the backtest fails otherwise.
+    ///
+    /// Args:
+    ///     recovery_half_life: Nanoseconds after which half of the taken quantity is assumed
+    ///         to have been refilled at its price level. ``0`` (the default) means it comes
+    ///         back only when the replayed feed empties or recreates the level.
+    #[pyo3(signature = (recovery_half_life=0))]
+    pub fn taker_liquidity_consumption(
+        mut slf: PyRefMut<Self>,
+        recovery_half_life: i64,
+    ) -> PyRefMut<Self> {
+        slf.consume_liquidity = true;
+        slf.recovery_half_life = recovery_half_life;
+        slf
+    }
+
     /// Sets the initial capacity of the vector storing the last market trades.
     /// The default value is `0`, indicating that no last trades are stored.
     pub fn last_trades_capacity(mut slf: PyRefMut<Self>, capacity: usize) -> PyRefMut<Self> {
@@ -512,9 +534,11 @@ fn _hftbacktest(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// 2 = v1 + delta-based local fill accounting (kills cancel-reject phantom fills) +
 ///     per-piece taker-walk responses (multi-level IOC/FOK/GTC/Market fills fully reach
 ///     the local position/balance instead of only the last piece) (2026-07-02).
+/// 3 = v2 + optional taker liquidity consumption, `BacktestAsset.taker_liquidity_consumption`
+///     (off by default; results without it are unchanged) (2026-12-24).
 #[pyfunction]
 pub fn pf_patch_version() -> u32 {
-    2
+    3
 }
 
 /// Read and RESET the PartialFillExchange fill-path counters since the last call:
@@ -554,6 +578,13 @@ pub fn build_hashmap_backtest(assets: Vec<PyRefMut<BacktestAsset>>) -> PyResult<
         {
             return PyResult::Err(PyErr::new::<PyValueError, _>(
                 "L3PartialFillExchange is unsupported.",
+            ));
+        }
+        if asset.consume_liquidity
+            && !matches!(asset.exch_kind, ExchangeKind::PartialFillExchange {})
+        {
+            return PyResult::Err(PyErr::new::<PyValueError, _>(
+                "taker_liquidity_consumption needs partial_fill_exchange.",
             ));
         }
 
@@ -611,6 +642,13 @@ pub fn build_roivec_backtest(assets: Vec<PyRefMut<BacktestAsset>>) -> PyResult<u
         {
             return PyResult::Err(PyErr::new::<PyValueError, _>(
                 "L3PartialFillExchange is unsupported.",
+            ));
+        }
+        if asset.consume_liquidity
+            && !matches!(asset.exch_kind, ExchangeKind::PartialFillExchange {})
+        {
+            return PyResult::Err(PyErr::new::<PyValueError, _>(
+                "taker_liquidity_consumption needs partial_fill_exchange.",
             ));
         }
 

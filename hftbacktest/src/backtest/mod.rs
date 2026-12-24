@@ -326,6 +326,8 @@ where
                     State::new(asset_type, fee_model),
                     queue_model,
                     order_e2l,
+                    false,
+                    0,
                 );
 
                 Ok(Asset {
