@@ -470,7 +470,7 @@ where
         order: &mut Order,
         timestamp: i64,
     ) -> Result<(), BacktestError> {
-        let (prev_order_price_tick, prev_leaves_qty) = {
+        let (prev_order_price_tick, prev_leaves_qty, prev_exec_qty) = {
             let order_borrowed = self.orders.borrow();
             let exch_order = order_borrowed.get(&order.order_id);
 
@@ -482,18 +482,33 @@ where
             }
 
             let exch_order = exch_order.unwrap();
-            (exch_order.price_tick, exch_order.leaves_qty)
+            (
+                exch_order.price_tick,
+                exch_order.leaves_qty,
+                exch_order.qty - exch_order.leaves_qty,
+            )
         };
+
+        // The request's qty is the quantity the order is to have open from now on. The local
+        // side books fills from the growth of `qty - leaves_qty`, so that difference must stay
+        // the quantity executed over the whole life of the order id: `qty` becomes the new open
+        // quantity plus what was executed before the modification. (Before patch v5 the
+        // replaced order kept a stale `leaves_qty` and the shrunk one restarted at zero
+        // executed: a larger replacement booked a fill that never happened, at price zero,
+        // and fills after a modification of a partly filled order were under-counted.)
+        let new_leaves_qty = order.qty;
 
         // The initialization of the order queue position may not occur when the modified quantity
         // is smaller than the previous quantity, depending on the exchanges. It may need to
         // implement exchange-specific specialization.
         if RESET_QUEUE_POS
             || prev_order_price_tick != order.price_tick
-            || order.qty > prev_leaves_qty
+            || new_leaves_qty > prev_leaves_qty
         {
             let mut cancel_order = order.clone();
             self.ack_cancel(&mut cancel_order, timestamp)?;
+            order.qty = new_leaves_qty + prev_exec_qty;
+            order.leaves_qty = new_leaves_qty;
             self.ack_new(order, timestamp)?;
             // todo: Status::Replaced or Status::New?
         } else {
@@ -501,12 +516,13 @@ where
             let exch_order = order_borrowed.get_mut(&order.order_id);
             let exch_order = exch_order.unwrap();
 
-            exch_order.qty = order.qty;
-            exch_order.leaves_qty = order.qty;
+            exch_order.qty = new_leaves_qty + prev_exec_qty;
+            exch_order.leaves_qty = new_leaves_qty;
             exch_order.exch_timestamp = timestamp;
             // todo: Status::Replaced or Status::New?
             exch_order.status = Status::New;
-            order.leaves_qty = order.qty;
+            order.qty = new_leaves_qty + prev_exec_qty;
+            order.leaves_qty = new_leaves_qty;
             order.exch_timestamp = timestamp;
             order.status = Status::New;
         }

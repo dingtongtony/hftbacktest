@@ -562,9 +562,14 @@ fn _hftbacktest(m: &Bound<'_, PyModule>) -> PyResult<()> {
 ///     (off by default; results without it are unchanged) (2026-12-24).
 /// 4 = v3 + the taken quantity can recover at two speeds (`fast_share`, `fast_half_life`);
 ///     without them v3 results are unchanged (2026-12-24).
+/// 5 = v4 + `modify` keeps the local fill accounting right: `qty - leaves_qty` of a modified
+///     order stays the quantity executed over the life of its id, so a replacement with a
+///     larger quantity no longer books a fill that never happened and fills after a
+///     modification of a partly filled order are counted in full. Runs that never call
+///     `modify` are unchanged (2026-12-25).
 #[pyfunction]
 pub fn pf_patch_version() -> u32 {
-    4
+    5
 }
 
 /// Read and RESET the PartialFillExchange fill-path counters since the last call:
