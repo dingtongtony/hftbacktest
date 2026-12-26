@@ -231,13 +231,15 @@ pub fn build_asset(input: TokenStream) -> TokenStream {
                         } else {
                             (Ident::new("Local", Span::call_site()), em_ident.clone())
                         };
-                        // Only PartialFillExchange models taker liquidity consumption.
+                        // Only PartialFillExchange models taker liquidity consumption and the
+                        // book-cross fill cap.
                         let exch_extra_args = if !l3 && em_ident == "PartialFillExchange" {
                             quote! {
                                 #asset.consume_liquidity,
                                 #asset.recovery_half_life,
                                 #asset.fast_share,
                                 #asset.fast_half_life,
+                                #asset.cross_fill,
                             }
                         } else {
                             quote! {}

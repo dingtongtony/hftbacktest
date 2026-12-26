@@ -125,6 +125,7 @@ pub struct BacktestAsset {
     recovery_half_life: i64,
     fast_share: f64,
     fast_half_life: i64,
+    cross_fill: u8,
 }
 
 unsafe impl Send for BacktestAsset {}
@@ -160,6 +161,7 @@ impl BacktestAsset {
             recovery_half_life: 0,
             fast_share: 0.0,
             fast_half_life: 0,
+            cross_fill: 0,
         }
     }
 
@@ -491,6 +493,21 @@ impl BacktestAsset {
         Ok(slf)
     }
 
+    /// Stops the replayed book from filling a resting order in full when the opposite best
+    /// price reaches or passes the order's price. By default it does, whatever the size of the
+    /// order, which hands a hypothetical order volume the market never traded. Needs the
+    /// partial-fill exchange model; building the backtest fails otherwise.
+    ///
+    /// Args:
+    ///     displayed: ``True`` (the default): quantity the feed adds on the opposite side at
+    ///         or through the order's price fills it, and no more than that quantity.
+    ///         ``False``: the book fills nothing, only trades do.
+    #[pyo3(signature = (displayed=true))]
+    pub fn book_cross_fill_cap(mut slf: PyRefMut<Self>, displayed: bool) -> PyRefMut<Self> {
+        slf.cross_fill = if displayed { 1 } else { 2 };
+        slf
+    }
+
     /// Sets the initial capacity of the vector storing the last market trades.
     /// The default value is `0`, indicating that no last trades are stored.
     pub fn last_trades_capacity(mut slf: PyRefMut<Self>, capacity: usize) -> PyRefMut<Self> {
@@ -567,9 +584,12 @@ fn _hftbacktest(m: &Bound<'_, PyModule>) -> PyResult<()> {
 ///     larger quantity no longer books a fill that never happened and fills after a
 ///     modification of a partly filled order are counted in full. Runs that never call
 ///     `modify` are unchanged (2026-12-25).
+/// 6 = v5 + optional book-cross fill cap, `BacktestAsset.book_cross_fill_cap`: the book moving
+///     to or through the price of a resting order no longer fills it in full (off by default;
+///     results without it are unchanged) (2026-12-26).
 #[pyfunction]
 pub fn pf_patch_version() -> u32 {
-    5
+    6
 }
 
 /// Read and RESET the PartialFillExchange fill-path counters since the last call:
@@ -616,6 +636,12 @@ pub fn build_hashmap_backtest(assets: Vec<PyRefMut<BacktestAsset>>) -> PyResult<
         {
             return PyResult::Err(PyErr::new::<PyValueError, _>(
                 "taker_liquidity_consumption needs partial_fill_exchange.",
+            ));
+        }
+        if asset.cross_fill != 0 && !matches!(asset.exch_kind, ExchangeKind::PartialFillExchange {})
+        {
+            return PyResult::Err(PyErr::new::<PyValueError, _>(
+                "book_cross_fill_cap needs partial_fill_exchange.",
             ));
         }
 
@@ -680,6 +706,12 @@ pub fn build_roivec_backtest(assets: Vec<PyRefMut<BacktestAsset>>) -> PyResult<u
         {
             return PyResult::Err(PyErr::new::<PyValueError, _>(
                 "taker_liquidity_consumption needs partial_fill_exchange.",
+            ));
+        }
+        if asset.cross_fill != 0 && !matches!(asset.exch_kind, ExchangeKind::PartialFillExchange {})
+        {
+            return PyResult::Err(PyErr::new::<PyValueError, _>(
+                "book_cross_fill_cap needs partial_fill_exchange.",
             ));
         }
 

@@ -134,6 +134,25 @@ use crate::{
 /// Only the exchange side is adjusted; the local depth the strategy reads is still the replayed
 /// feed.
 ///
+/// **Book-cross fill cap (optional, off by default)**
+/// By default a resting order is filled in full, whatever its size, as soon as the opposite best
+/// price of the replayed book reaches or passes its price ("Your order price <= the best bid
+/// price" above). That is right for an order that really was in the recorded book, and too
+/// generous for one that was not: nobody traded its quantity, so the replay hands out volume
+/// the market never had, the more the larger the order. With `cross_fill` set the book alone
+/// no longer fills an order in full:
+///
+/// - `CROSS_FILL_DISPLAYED`: quantity the feed adds on the opposite side at or through our
+///   price would have met our order first, so that quantity, and no more, fills it (best price
+///   first when several of our orders are reached). Snapshot rows restate a book after a feed
+///   resync and add nothing. This is still an upper bound: a passive quote that moves through
+///   our price would in fact have been placed behind it.
+/// - `CROSS_FILL_TRADES`: the book fills nothing; only trades do.
+///
+/// In both modes trades fill as before: a print through our price hands us its quantity, a
+/// print at our price what is left of it after the queue ahead, and once the level has traded
+/// out nothing is ahead of us any more.
+///
 /// **General Comment**
 /// Simulating partial fills accurately can be challenging, as they may indicate potential market
 /// impact. The rule of thumb is to ensure that your backtesting results align with your live
@@ -172,7 +191,17 @@ where
     fast_half_life: i64,
     taken_ask: HashMap<i64, Taken>,
     taken_bid: HashMap<i64, Taken>,
+
+    // Book-cross fill cap (see the type-level docs): one of the `CROSS_FILL_*` values.
+    cross_fill: u8,
 }
+
+/// The book moving to or through the price of a resting order fills it in full (stock).
+pub const CROSS_FILL_ALL: u8 = 0;
+/// It fills at most the quantity the feed adds on the opposite side at or through the price.
+pub const CROSS_FILL_DISPLAYED: u8 = 1;
+/// It fills nothing; only trades fill a resting order.
+pub const CROSS_FILL_TRADES: u8 = 2;
 
 /// Quantity our taker orders took at one price level, and when it was last brought up to date.
 /// `slow` recovers with `recovery_half_life` (or never), `fast` with `fast_half_life`.
@@ -202,7 +231,9 @@ where
     /// `consume_liquidity` turns on the taker liquidity consumption described in the type-level
     /// docs; `recovery_half_life` (nanoseconds, `0` = no recovery in time), `fast_share`
     /// (`0..=1`) and `fast_half_life` (nanoseconds) only matter then. `fast_share` is ignored
-    /// unless `fast_half_life > 0`. `(false, 0, 0.0, 0)` is the stock behaviour.
+    /// unless `fast_half_life > 0`. `cross_fill` is one of the `CROSS_FILL_*` values (anything
+    /// else counts as `CROSS_FILL_ALL`). `(false, 0, 0.0, 0, CROSS_FILL_ALL)` is the stock
+    /// behaviour.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         depth: MD,
@@ -213,6 +244,7 @@ where
         recovery_half_life: i64,
         fast_share: f64,
         fast_half_life: i64,
+        cross_fill: u8,
     ) -> Self {
         let fast_share = if fast_half_life > 0 && fast_share.is_finite() {
             fast_share.clamp(0.0, 1.0)
@@ -235,6 +267,11 @@ where
             fast_half_life: fast_half_life.max(0),
             taken_ask: Default::default(),
             taken_bid: Default::default(),
+            cross_fill: if cross_fill == CROSS_FILL_DISPLAYED || cross_fill == CROSS_FILL_TRADES {
+                cross_fill
+            } else {
+                CROSS_FILL_ALL
+            },
         }
     }
 
@@ -638,6 +675,60 @@ where
                             )?;
                         }
                     }
+                }
+            }
+        }
+        self.remove_filled_orders();
+        Ok(())
+    }
+
+    /// `CROSS_FILL_DISPLAYED`: the feed has just added `added` on the bid (`bid == true`) or
+    /// ask side at `price_tick`. Our resting orders on the other side priced at or through that
+    /// level would have been met by it first, so it is handed out to them, best price first
+    /// and the older order first at one price, never more than `added` in all.
+    fn fill_from_added(
+        &mut self,
+        bid: bool,
+        price_tick: i64,
+        added: f64,
+        timestamp: i64,
+    ) -> Result<(), BacktestError> {
+        {
+            let orders = self.orders.clone();
+            let mut orders_borrowed = orders.borrow_mut();
+            if orders_borrowed.is_empty() {
+                return Ok(());
+            }
+            let mut targets: Vec<(i64, OrderId)> = orders_borrowed
+                .values()
+                .filter(|o| {
+                    if bid {
+                        o.side == Side::Sell && o.price_tick <= price_tick
+                    } else {
+                        o.side == Side::Buy && o.price_tick >= price_tick
+                    }
+                })
+                .map(|o| (if bid { o.price_tick } else { -o.price_tick }, o.order_id))
+                .collect();
+            if targets.is_empty() {
+                return Ok(());
+            }
+            targets.sort_unstable();
+            let lot_size = self.depth.lot_size();
+            let mut remaining = added;
+            for (_, order_id) in targets {
+                let order = orders_borrowed.get_mut(&order_id).unwrap();
+                // Whole lots: the feed and the orders are in lots, the running difference is not
+                // exactly.
+                let exec_qty = (order.leaves_qty.min(remaining) / lot_size).round() * lot_size;
+                if exec_qty <= 0.0 {
+                    break;
+                }
+                remaining -= exec_qty;
+                pf_record(&PF_BEST_N, &PF_BEST_Q, exec_qty);
+                self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty)?;
+                if order.status == Status::Filled {
+                    self.filled_orders.push(order.order_id);
                 }
             }
         }
@@ -1088,8 +1179,24 @@ where
                 self.on_feed_qty(false, price_tick, prev_qty, new_qty, snapshot);
             }
             self.on_bid_qty_chg(price_tick, prev_qty, new_qty);
-            if best_bid_tick > prev_best_bid_tick {
-                self.on_best_bid_update(prev_best_bid_tick, best_bid_tick, timestamp)?;
+            if self.cross_fill == CROSS_FILL_ALL {
+                if best_bid_tick > prev_best_bid_tick {
+                    self.on_best_bid_update(prev_best_bid_tick, best_bid_tick, timestamp)?;
+                }
+            } else if self.cross_fill == CROSS_FILL_DISPLAYED
+                && !event.is(EXCH_BID_DEPTH_SNAPSHOT_EVENT)
+                && price_tick <= best_bid_tick
+            {
+                // A level above the previous best was not in the book until now, whatever
+                // quantity the map still held for it from before the ask came down through it.
+                let added = if price_tick > prev_best_bid_tick {
+                    new_qty
+                } else {
+                    new_qty - prev_qty
+                };
+                if added > 0.0 {
+                    self.fill_from_added(true, price_tick, added, timestamp)?;
+                }
             }
         } else if event.is(EXCH_ASK_DEPTH_EVENT) || event.is(EXCH_ASK_DEPTH_SNAPSHOT_EVENT) {
             let (price_tick, prev_best_ask_tick, best_ask_tick, prev_qty, new_qty, timestamp) =
@@ -1100,8 +1207,22 @@ where
                 self.on_feed_qty(true, price_tick, prev_qty, new_qty, snapshot);
             }
             self.on_ask_qty_chg(price_tick, prev_qty, new_qty);
-            if best_ask_tick < prev_best_ask_tick {
-                self.on_best_ask_update(prev_best_ask_tick, best_ask_tick, timestamp)?;
+            if self.cross_fill == CROSS_FILL_ALL {
+                if best_ask_tick < prev_best_ask_tick {
+                    self.on_best_ask_update(prev_best_ask_tick, best_ask_tick, timestamp)?;
+                }
+            } else if self.cross_fill == CROSS_FILL_DISPLAYED
+                && !event.is(EXCH_ASK_DEPTH_SNAPSHOT_EVENT)
+                && price_tick >= best_ask_tick
+            {
+                let added = if price_tick < prev_best_ask_tick {
+                    new_qty
+                } else {
+                    new_qty - prev_qty
+                };
+                if added > 0.0 {
+                    self.fill_from_added(false, price_tick, added, timestamp)?;
+                }
             }
         } else if event.is(EXCH_BUY_TRADE_EVENT) {
             let price_tick = (event.px / self.depth.tick_size()).round() as i64;
