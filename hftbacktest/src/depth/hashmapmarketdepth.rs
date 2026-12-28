@@ -198,12 +198,13 @@ impl L2MarketDepth for HashMapMarketDepth {
             Side::Buy => {
                 if clear_upto_price.is_finite() {
                     let clear_upto = (clear_upto_price / self.tick_size).round() as i64;
-                    if self.best_bid_tick != INVALID_MIN {
-                        for t in clear_upto..(self.best_bid_tick + 1) {
-                            if self.bid_depth.contains_key(&t) {
-                                self.bid_depth.remove(&t);
-                            }
-                        }
+                    // Removes the levels from `clear_upto` to the best bid. This goes over the
+                    // levels that exist, not over every tick in between: a clear price far from
+                    // the book (snapshots carry them) would otherwise take millions of steps.
+                    let best_bid_tick = self.best_bid_tick;
+                    if best_bid_tick != INVALID_MIN && clear_upto <= best_bid_tick {
+                        self.bid_depth
+                            .retain(|&t, _| t < clear_upto || t > best_bid_tick);
                     }
                     self.best_bid_tick =
                         depth_below(&self.bid_depth, clear_upto - 1, self.low_bid_tick);
@@ -218,12 +219,11 @@ impl L2MarketDepth for HashMapMarketDepth {
             Side::Sell => {
                 if clear_upto_price.is_finite() {
                     let clear_upto = (clear_upto_price / self.tick_size).round() as i64;
-                    if self.best_ask_tick != INVALID_MAX {
-                        for t in self.best_ask_tick..(clear_upto + 1) {
-                            if self.ask_depth.contains_key(&t) {
-                                self.ask_depth.remove(&t);
-                            }
-                        }
+                    // Removes the levels from the best ask to `clear_upto`; see the bid side.
+                    let best_ask_tick = self.best_ask_tick;
+                    if best_ask_tick != INVALID_MAX && best_ask_tick <= clear_upto {
+                        self.ask_depth
+                            .retain(|&t, _| t < best_ask_tick || t > clear_upto);
                     }
                     self.best_ask_tick =
                         depth_above(&self.ask_depth, clear_upto + 1, self.high_ask_tick);
@@ -842,5 +842,296 @@ mod tests {
         assert_eq!(depth.best_ask_tick(), 5001);
         assert_eq_qty!(depth.ask_qty_at_tick(4981), 0.0, lot_size);
         assert_eq_qty!(depth.ask_qty_at_tick(5002), 0.002, lot_size);
+    }
+}
+
+/// `clear_depth` with a finite price removes the levels that exist instead of walking every tick.
+/// These tests hold it to the loop it replaced.
+#[cfg(test)]
+mod clear_depth_tests {
+    use std::time::{Duration, Instant};
+
+    use super::{HashMapMarketDepth, depth_above, depth_below};
+    use crate::{
+        depth::{INVALID_MAX, INVALID_MIN, L2MarketDepth},
+        types::Side,
+    };
+
+    const TICK_SIZE: f64 = 0.1;
+    const LOT_SIZE: f64 = 0.001;
+    const FAR: i64 = 1_000_000_000;
+
+    fn px(tick: i64) -> f64 {
+        tick as f64 * TICK_SIZE
+    }
+
+    /// The code before the change, the reference. With `every_tick` it walks every tick between
+    /// the clear price and the best, as the old code did. Without, it visits the same range but
+    /// only the ticks that have a level, which is what makes a far clear price affordable here.
+    fn clear_depth_reference(
+        depth: &mut HashMapMarketDepth,
+        side: Side,
+        clear_upto_price: f64,
+        every_tick: bool,
+    ) {
+        match side {
+            Side::Buy => {
+                if clear_upto_price.is_finite() {
+                    let clear_upto = (clear_upto_price / depth.tick_size).round() as i64;
+                    if depth.best_bid_tick != INVALID_MIN {
+                        if every_tick {
+                            for t in clear_upto..(depth.best_bid_tick + 1) {
+                                if depth.bid_depth.contains_key(&t) {
+                                    depth.bid_depth.remove(&t);
+                                }
+                            }
+                        } else {
+                            let range = clear_upto..(depth.best_bid_tick + 1);
+                            let ticks: Vec<i64> = depth
+                                .bid_depth
+                                .keys()
+                                .copied()
+                                .filter(|t| range.contains(t))
+                                .collect();
+                            for t in ticks {
+                                depth.bid_depth.remove(&t);
+                            }
+                        }
+                    }
+                    depth.best_bid_tick =
+                        depth_below(&depth.bid_depth, clear_upto - 1, depth.low_bid_tick);
+                } else {
+                    depth.bid_depth.clear();
+                    depth.best_bid_tick = INVALID_MIN;
+                }
+                if depth.best_bid_tick == INVALID_MIN {
+                    depth.low_bid_tick = INVALID_MAX;
+                }
+            }
+            Side::Sell => {
+                if clear_upto_price.is_finite() {
+                    let clear_upto = (clear_upto_price / depth.tick_size).round() as i64;
+                    if depth.best_ask_tick != INVALID_MAX {
+                        if every_tick {
+                            for t in depth.best_ask_tick..(clear_upto + 1) {
+                                if depth.ask_depth.contains_key(&t) {
+                                    depth.ask_depth.remove(&t);
+                                }
+                            }
+                        } else {
+                            let range = depth.best_ask_tick..(clear_upto + 1);
+                            let ticks: Vec<i64> = depth
+                                .ask_depth
+                                .keys()
+                                .copied()
+                                .filter(|t| range.contains(t))
+                                .collect();
+                            for t in ticks {
+                                depth.ask_depth.remove(&t);
+                            }
+                        }
+                    }
+                    depth.best_ask_tick =
+                        depth_above(&depth.ask_depth, clear_upto + 1, depth.high_ask_tick);
+                } else {
+                    depth.ask_depth.clear();
+                    depth.best_ask_tick = INVALID_MAX;
+                }
+                if depth.best_ask_tick == INVALID_MAX {
+                    depth.high_ask_tick = INVALID_MIN;
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn bids(depth: &mut HashMapMarketDepth, ticks: &[i64]) {
+        for (i, &t) in ticks.iter().enumerate() {
+            depth.update_bid_depth(px(t), (i + 1) as f64, 0);
+        }
+    }
+
+    fn asks(depth: &mut HashMapMarketDepth, ticks: &[i64]) {
+        for (i, &t) in ticks.iter().enumerate() {
+            depth.update_ask_depth(px(t), (i + 1) as f64, 0);
+        }
+    }
+
+    /// Levels on both sides, nothing crossed.
+    fn two_sided(depth: &mut HashMapMarketDepth) {
+        bids(depth, &[90, 95, 98, 99]);
+        asks(depth, &[101, 102, 105, 110]);
+        assert_eq!((depth.best_bid_tick, depth.best_ask_tick), (99, 101));
+    }
+
+    /// A bid above the lowest asks: the asks at 100 and 101 stay in the map below the best ask.
+    fn asks_below_best_ask(depth: &mut HashMapMarketDepth) {
+        bids(depth, &[90, 95, 99]);
+        asks(depth, &[100, 101, 105, 110]);
+        depth.update_bid_depth(px(102), 7.0, 0);
+        assert_eq!((depth.best_bid_tick, depth.best_ask_tick), (102, 105));
+        assert!(depth.ask_depth.contains_key(&100) && depth.ask_depth.contains_key(&101));
+    }
+
+    /// An ask below the highest bids: the bids at 98 and 99 stay in the map above the best bid.
+    fn bids_above_best_bid(depth: &mut HashMapMarketDepth) {
+        bids(depth, &[90, 95, 98, 99]);
+        asks(depth, &[101, 105, 110]);
+        depth.update_ask_depth(px(97), 7.0, 0);
+        assert_eq!((depth.best_bid_tick, depth.best_ask_tick), (95, 97));
+        assert!(depth.bid_depth.contains_key(&98) && depth.bid_depth.contains_key(&99));
+    }
+
+    fn asks_only(depth: &mut HashMapMarketDepth) {
+        asks(depth, &[101, 102, 105, 110]);
+        assert_eq!(depth.best_bid_tick, INVALID_MIN);
+    }
+
+    fn bids_only(depth: &mut HashMapMarketDepth) {
+        bids(depth, &[90, 95, 98, 99]);
+        assert_eq!(depth.best_ask_tick, INVALID_MAX);
+    }
+
+    fn empty(_depth: &mut HashMapMarketDepth) {}
+
+    /// No best ask and no best bid, yet a level is left in each map.
+    fn no_best_but_levels_left(depth: &mut HashMapMarketDepth) {
+        asks(depth, &[100, 105]);
+        depth.update_bid_depth(px(102), 7.0, 0);
+        depth.update_ask_depth(px(105), 0.0, 0);
+        assert_eq!(depth.best_ask_tick, INVALID_MAX);
+        assert!(depth.ask_depth.contains_key(&100));
+        depth.update_ask_depth(px(101), 3.0, 0);
+        depth.update_ask_depth(px(101), 0.0, 0);
+        depth.update_bid_depth(px(102), 0.0, 0);
+        assert_eq!(depth.best_bid_tick, INVALID_MIN);
+        depth.update_bid_depth(px(99), 2.0, 0);
+        depth.update_ask_depth(px(98), 2.0, 0);
+        depth.update_ask_depth(px(98), 0.0, 0);
+        assert_eq!((depth.best_bid_tick, depth.best_ask_tick), (INVALID_MIN, INVALID_MAX));
+        assert!(depth.bid_depth.contains_key(&99));
+    }
+
+    const BOOKS: [(&str, fn(&mut HashMapMarketDepth)); 7] = [
+        ("two_sided", two_sided),
+        ("asks_below_best_ask", asks_below_best_ask),
+        ("bids_above_best_bid", bids_above_best_bid),
+        ("asks_only", asks_only),
+        ("bids_only", bids_only),
+        ("empty", empty),
+        ("no_best_but_levels_left", no_best_but_levels_left),
+    ];
+
+    fn book(build: fn(&mut HashMapMarketDepth)) -> HashMapMarketDepth {
+        let mut depth = HashMapMarketDepth::new(TICK_SIZE, LOT_SIZE);
+        build(&mut depth);
+        depth
+    }
+
+    fn assert_same(a: &HashMapMarketDepth, b: &HashMapMarketDepth, what: &str) {
+        assert_eq!(a.bid_depth, b.bid_depth, "bids, {what}");
+        assert_eq!(a.ask_depth, b.ask_depth, "asks, {what}");
+        assert_eq!(a.best_bid_tick, b.best_bid_tick, "best bid, {what}");
+        assert_eq!(a.best_ask_tick, b.best_ask_tick, "best ask, {what}");
+        assert_eq!(a.low_bid_tick, b.low_bid_tick, "low bid, {what}");
+        assert_eq!(a.high_ask_tick, b.high_ask_tick, "high ask, {what}");
+    }
+
+    /// Every clear price around each book: inside it, beyond its far end, on the wrong side of
+    /// the best. The new code, the old loop and the old loop over the existing levels only all
+    /// leave the same book.
+    #[test]
+    fn clear_depth_matches_the_tick_by_tick_loop() {
+        let mut removed_something = 0;
+        for (name, build) in BOOKS {
+            for side in [Side::Buy, Side::Sell] {
+                for clear_upto in 80..=120 {
+                    let what = format!("{name}, {side:?}, clear up to tick {clear_upto}");
+                    let before = book(build);
+                    let mut new = book(build);
+                    let mut old = book(build);
+                    let mut old_existing_levels = book(build);
+                    new.clear_depth(side, px(clear_upto));
+                    clear_depth_reference(&mut old, side, px(clear_upto), true);
+                    clear_depth_reference(&mut old_existing_levels, side, px(clear_upto), false);
+                    assert_same(&new, &old, &what);
+                    assert_same(&old_existing_levels, &old, &what);
+                    if new.bid_depth != before.bid_depth || new.ask_depth != before.ask_depth {
+                        removed_something += 1;
+                    }
+                }
+                for clear_upto_price in [f64::INFINITY, f64::NEG_INFINITY] {
+                    let what = format!("{name}, {side:?}, clear up to {clear_upto_price}");
+                    let mut new = book(build);
+                    let mut old = book(build);
+                    new.clear_depth(side, clear_upto_price);
+                    clear_depth_reference(&mut old, side, clear_upto_price, true);
+                    assert_same(&new, &old, &what);
+                }
+            }
+        }
+        // The comparison is not between books that no clear ever touched.
+        assert!(removed_something > 100, "{removed_something}");
+    }
+
+    /// The clear prices of snapshots: an ask clear a billion ticks above the book, a bid clear a
+    /// billion ticks below. The old loop needs many seconds for one of these.
+    #[test]
+    fn clear_depth_with_a_far_price_is_prompt() {
+        for (name, build) in BOOKS {
+            for (side, clear_upto) in [
+                (Side::Sell, FAR),
+                (Side::Sell, 110 + FAR),
+                (Side::Buy, -FAR),
+                (Side::Buy, 90 - FAR),
+            ] {
+                let what = format!("{name}, {side:?}, clear up to tick {clear_upto}");
+                let mut new = book(build);
+                let mut old_existing_levels = book(build);
+                let started = Instant::now();
+                new.clear_depth(side, px(clear_upto));
+                let elapsed = started.elapsed();
+                assert!(elapsed < Duration::from_millis(200), "{what}: {elapsed:?}");
+                clear_depth_reference(&mut old_existing_levels, side, px(clear_upto), false);
+                assert_same(&new, &old_existing_levels, &what);
+                match side {
+                    Side::Sell => {
+                        assert_eq!(new.best_ask_tick, INVALID_MAX, "{what}");
+                        assert_eq!(new.high_ask_tick, INVALID_MIN, "{what}");
+                        // Only what sat below the best ask is left.
+                        assert!(new.ask_depth.len() <= 2, "{what}");
+                    }
+                    _ => {
+                        assert_eq!(new.best_bid_tick, INVALID_MIN, "{what}");
+                        assert_eq!(new.low_bid_tick, INVALID_MAX, "{what}");
+                        assert!(new.bid_depth.len() <= 2, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// As in the data: the far level itself is in the book (an ask at 3,094 on a coin that trades
+    /// at 0.0143) and the clear price of the next snapshot is that level.
+    #[test]
+    fn clear_depth_removes_a_far_level() {
+        let build: fn(&mut HashMapMarketDepth) = |depth| {
+            bids(depth, &[1, 95, 99]);
+            asks(depth, &[101, 105, FAR]);
+        };
+        let mut new = book(build);
+        let mut old_existing_levels = book(build);
+        assert_eq!(new.high_ask_tick, FAR);
+        let started = Instant::now();
+        new.clear_depth(Side::Sell, px(FAR));
+        new.clear_depth(Side::Buy, px(1));
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+        clear_depth_reference(&mut old_existing_levels, Side::Sell, px(FAR), false);
+        clear_depth_reference(&mut old_existing_levels, Side::Buy, px(1), true);
+        assert_same(&new, &old_existing_levels, "far level");
+        assert!(new.ask_depth.is_empty() && new.bid_depth.is_empty());
+        assert_eq!((new.best_bid_tick, new.best_ask_tick), (INVALID_MIN, INVALID_MAX));
+        assert_eq!((new.low_bid_tick, new.high_ask_tick), (INVALID_MAX, INVALID_MIN));
     }
 }

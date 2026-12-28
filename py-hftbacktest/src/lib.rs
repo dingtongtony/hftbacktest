@@ -587,9 +587,13 @@ fn _hftbacktest(m: &Bound<'_, PyModule>) -> PyResult<()> {
 /// 6 = v5 + optional book-cross fill cap, `BacktestAsset.book_cross_fill_cap`: the book moving
 ///     to or through the price of a resting order no longer fills it in full (off by default;
 ///     results without it are unchanged) (2026-12-26).
+/// 7 = v6 + clearing one side of the book up to a price no longer walks every tick between the
+///     best price and the clear price (a far clear price in a snapshot took seconds; the
+///     resulting book is the same), and the array book (`ROIVectorMarketDepth`) clears asks up
+///     to a price inside the range of interest instead of leaving them in place (2026-12-28).
 #[pyfunction]
 pub fn pf_patch_version() -> u32 {
-    6
+    7
 }
 
 /// Read and RESET the PartialFillExchange fill-path counters since the last call:

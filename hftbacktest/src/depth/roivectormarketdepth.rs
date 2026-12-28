@@ -276,12 +276,19 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                 if clear_upto_price.is_finite() {
                     let clear_upto = (clear_upto_price / self.tick_size).round() as i64;
                     if self.best_bid_tick != INVALID_MIN {
-                        let from = (clear_upto - self.roi_lb).max(0);
-                        let to = self.best_bid_tick + 1 - self.roi_lb;
-                        for t in from..to {
-                            unsafe {
-                                *self.bid_depth.get_unchecked_mut(t as usize) = 0.0;
-                            }
+                        // Both ends are kept inside the array: the clear price can be anywhere,
+                        // also outside the range of interest.
+                        let len = self.bid_depth.len() as i64;
+                        let from = clear_upto.saturating_sub(self.roi_lb).clamp(0, len);
+                        let to = self
+                            .best_bid_tick
+                            .saturating_add(1)
+                            .saturating_sub(self.roi_lb)
+                            .clamp(0, len);
+                        if from < to {
+                            self.bid_depth[from as usize..to as usize]
+                                .iter_mut()
+                                .for_each(|q| *q = 0.0);
                         }
                     }
                     let low_bid_tick = if self.low_bid_tick == INVALID_MAX {
@@ -315,12 +322,19 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                 if clear_upto_price.is_finite() {
                     let clear_upto = (clear_upto_price / self.tick_size).round() as i64;
                     if self.best_ask_tick != INVALID_MAX {
-                        let from = self.best_ask_tick - self.roi_lb;
-                        let to = (clear_upto + 1 - self.roi_ub).min(self.ask_depth.len() as i64);
-                        for t in from..to {
-                            unsafe {
-                                *self.ask_depth.get_unchecked_mut(t as usize) = 0.0;
-                            }
+                        // The index of a tick is `tick - roi_lb`. Both ends are kept inside the
+                        // array: the clear price can be anywhere, also outside the range of
+                        // interest.
+                        let len = self.ask_depth.len() as i64;
+                        let from = self.best_ask_tick.saturating_sub(self.roi_lb).clamp(0, len);
+                        let to = clear_upto
+                            .saturating_add(1)
+                            .saturating_sub(self.roi_lb)
+                            .clamp(0, len);
+                        if from < to {
+                            self.ask_depth[from as usize..to as usize]
+                                .iter_mut()
+                                .for_each(|q| *q = 0.0);
                         }
                     }
                     let high_ask_tick = if self.high_ask_tick == INVALID_MIN {
@@ -1028,5 +1042,253 @@ mod tests {
         assert_eq!(depth.best_ask_tick(), 5001);
         assert_eq_qty!(depth.ask_qty_at_tick(4981), 0.0, lot_size);
         assert_eq_qty!(depth.ask_qty_at_tick(5002), 0.002, lot_size);
+    }
+}
+
+/// `clear_depth` of the array book against the hash-map book: with every level inside the range
+/// of interest, the same updates and clears leave the same book.
+#[cfg(test)]
+mod clear_depth_tests {
+    use super::ROIVectorMarketDepth;
+    use crate::{
+        depth::{HashMapMarketDepth, INVALID_MAX, INVALID_MIN, L2MarketDepth, MarketDepth},
+        types::Side,
+    };
+
+    const TICK_SIZE: f64 = 0.1;
+    const LOT_SIZE: f64 = 0.001;
+    const ROI_LB: i64 = 50;
+    const ROI_UB: i64 = 150;
+    const FAR: i64 = 1_000_000_000;
+
+    fn px(tick: i64) -> f64 {
+        tick as f64 * TICK_SIZE
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Bid(i64, f64),
+        Ask(i64, f64),
+        Clear(Side, i64),
+    }
+    use Step::{Ask, Bid, Clear};
+
+    struct Books {
+        hash: HashMapMarketDepth,
+        array: ROIVectorMarketDepth,
+    }
+
+    impl Books {
+        fn new() -> Self {
+            let array = ROIVectorMarketDepth::new(TICK_SIZE, LOT_SIZE, px(ROI_LB), px(ROI_UB));
+            assert_eq!(array.roi_tick(), (ROI_LB, ROI_UB));
+            Self {
+                hash: HashMapMarketDepth::new(TICK_SIZE, LOT_SIZE),
+                array,
+            }
+        }
+
+        fn after(steps: &[Step]) -> Self {
+            let mut books = Self::new();
+            for (i, &step) in steps.iter().enumerate() {
+                books.apply(step);
+                books.assert_agree(&format!("step {i} {step:?} of {steps:?}"));
+            }
+            books
+        }
+
+        fn apply(&mut self, step: Step) {
+            match step {
+                Bid(tick, qty) => {
+                    self.hash.update_bid_depth(px(tick), qty, 0);
+                    self.array.update_bid_depth(px(tick), qty, 0);
+                }
+                Ask(tick, qty) => {
+                    self.hash.update_ask_depth(px(tick), qty, 0);
+                    self.array.update_ask_depth(px(tick), qty, 0);
+                }
+                Clear(side, tick) => {
+                    self.hash.clear_depth(side, px(tick));
+                    self.array.clear_depth(side, px(tick));
+                }
+            }
+        }
+
+        fn assert_agree(&self, what: &str) {
+            assert_eq!(
+                self.array.best_bid_tick(),
+                self.hash.best_bid_tick(),
+                "best bid after {what}"
+            );
+            assert_eq!(
+                self.array.best_ask_tick(),
+                self.hash.best_ask_tick(),
+                "best ask after {what}"
+            );
+            for tick in ROI_LB..=ROI_UB {
+                assert_eq!(
+                    self.array.bid_qty_at_tick(tick),
+                    self.hash.bid_qty_at_tick(tick),
+                    "bid quantity at tick {tick} after {what}"
+                );
+                assert_eq!(
+                    self.array.ask_qty_at_tick(tick),
+                    self.hash.ask_qty_at_tick(tick),
+                    "ask quantity at tick {tick} after {what}"
+                );
+            }
+        }
+    }
+
+    const TWO_SIDED: [Step; 8] = [
+        Bid(90, 1.0),
+        Bid(95, 2.0),
+        Bid(98, 3.0),
+        Bid(99, 4.0),
+        Ask(101, 1.0),
+        Ask(102, 2.0),
+        Ask(105, 3.0),
+        Ask(110, 4.0),
+    ];
+
+    /// A bid above the lowest asks: the asks at 100 and 101 stay in the book below the best ask.
+    const ASKS_BELOW_BEST_ASK: [Step; 8] = [
+        Bid(90, 1.0),
+        Bid(95, 2.0),
+        Bid(99, 3.0),
+        Ask(100, 1.0),
+        Ask(101, 2.0),
+        Ask(105, 3.0),
+        Ask(110, 4.0),
+        Bid(102, 7.0),
+    ];
+
+    /// An ask below the highest bids: the bids at 98 and 99 stay in the book above the best bid.
+    const BIDS_ABOVE_BEST_BID: [Step; 8] = [
+        Bid(90, 1.0),
+        Bid(95, 2.0),
+        Bid(98, 3.0),
+        Bid(99, 4.0),
+        Ask(101, 1.0),
+        Ask(105, 2.0),
+        Ask(110, 3.0),
+        Ask(97, 7.0),
+    ];
+
+    const ASKS_ONLY: [Step; 4] = [Ask(101, 1.0), Ask(102, 2.0), Ask(105, 3.0), Ask(110, 4.0)];
+
+    const BIDS_ONLY: [Step; 4] = [Bid(90, 1.0), Bid(95, 2.0), Bid(98, 3.0), Bid(99, 4.0)];
+
+    /// The defect: an ask clear with a price inside the range of interest cleared nothing.
+    #[test]
+    fn ask_clear_inside_the_range_of_interest_clears() {
+        let mut books = Books::after(&TWO_SIDED);
+        books.apply(Clear(Side::Sell, 105));
+        for tick in [101, 102, 105] {
+            assert_eq!(books.array.ask_qty_at_tick(tick), 0.0, "tick {tick}");
+        }
+        assert_eq!(books.array.ask_qty_at_tick(110), 4.0);
+        assert_eq!(books.array.best_ask_tick(), 110);
+        assert_eq!(books.array.best_bid_tick(), 99);
+        books.assert_agree("ask clear up to 105");
+    }
+
+    #[test]
+    fn ask_clear_far_above_the_range_of_interest_clears_all_asks() {
+        for far in [ROI_UB + 1, ROI_UB + 1000, FAR] {
+            let mut books = Books::after(&TWO_SIDED);
+            books.apply(Clear(Side::Sell, far));
+            assert!(books.array.ask_depth().iter().all(|&qty| qty == 0.0));
+            assert_eq!(books.array.best_ask_tick(), INVALID_MAX);
+            assert_eq!(books.array.high_ask_tick, INVALID_MIN);
+            assert_eq!(books.array.best_bid_tick(), 99);
+            books.assert_agree(&format!("ask clear up to {far}"));
+        }
+    }
+
+    #[test]
+    fn bid_clear_far_below_the_range_of_interest_clears_all_bids() {
+        for far in [ROI_LB - 1, 0, -1000, -FAR] {
+            let mut books = Books::after(&TWO_SIDED);
+            books.apply(Clear(Side::Buy, far));
+            assert!(books.array.bid_depth().iter().all(|&qty| qty == 0.0));
+            assert_eq!(books.array.best_bid_tick(), INVALID_MIN);
+            assert_eq!(books.array.low_bid_tick, INVALID_MAX);
+            assert_eq!(books.array.best_ask_tick(), 101);
+            books.assert_agree(&format!("bid clear down to {far}"));
+        }
+    }
+
+    /// Every clear price from below the range of interest to above it, on each side of each book.
+    #[test]
+    fn clear_depth_agrees_with_the_hash_map_book() {
+        let books: [&[Step]; 6] = [
+            &TWO_SIDED,
+            &ASKS_BELOW_BEST_ASK,
+            &BIDS_ABOVE_BEST_BID,
+            &ASKS_ONLY,
+            &BIDS_ONLY,
+            &[],
+        ];
+        for steps in books {
+            for side in [Side::Buy, Side::Sell] {
+                let far = match side {
+                    Side::Sell => FAR,
+                    _ => -FAR,
+                };
+                let prices = ((ROI_LB - 60)..=(ROI_UB + 60)).chain([far]);
+                for clear_upto in prices {
+                    let mut books = Books::after(steps);
+                    books.apply(Clear(side, clear_upto));
+                    books.assert_agree(&format!(
+                        "{side:?} clear up to tick {clear_upto} of {steps:?}"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Updates and clears one after another on the same pair of books.
+    #[test]
+    fn updates_and_clears_in_sequence_agree_with_the_hash_map_book() {
+        let books = Books::after(&[
+            Bid(90, 1.0),
+            Bid(95, 2.0),
+            Bid(99, 3.0),
+            Ask(101, 1.0),
+            Ask(102, 2.0),
+            Ask(105, 3.0),
+            Ask(110, 4.0),
+            // Inside the range of interest.
+            Clear(Side::Sell, 102),
+            Ask(103, 5.0),
+            // Far above it.
+            Clear(Side::Sell, FAR),
+            Ask(104, 1.0),
+            Ask(108, 2.0),
+            Clear(Side::Buy, 95),
+            Bid(97, 2.0),
+            // Far below it.
+            Clear(Side::Buy, -FAR),
+            Bid(96, 1.0),
+            Bid(98, 2.0),
+            // Crosses the bid at 98, which stays in the book above the best bid.
+            Ask(97, 3.0),
+            Clear(Side::Sell, 100),
+            // On the wrong side of the best, outside the range of interest.
+            Clear(Side::Buy, 1000),
+            Clear(Side::Sell, 20),
+            Bid(100, 6.0),
+            Clear(Side::Buy, 99),
+            Clear(Side::Sell, 104),
+        ]);
+        assert_eq!(books.array.best_bid_tick(), 96);
+        assert_eq!(books.array.best_ask_tick(), 108);
+        assert_eq!(books.array.bid_qty_at_tick(96), 1.0);
+        // The bid at 98 was above the best bid when the bids from 99 up were cleared; the search
+        // for the new best starts two ticks below the clear price, so it is still there.
+        assert_eq!(books.array.bid_qty_at_tick(98), 2.0);
+        assert_eq!(books.array.ask_qty_at_tick(104), 0.0);
+        assert_eq!(books.array.ask_qty_at_tick(108), 2.0);
     }
 }
